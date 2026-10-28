@@ -69,6 +69,11 @@ The full layer-by-layer reasoning — what we used, what we considered instead, 
 | 6 | Citation-lag & competitive-intelligence analytics | ✅ Done |
 | 7 | Streamlit app + polish | ✅ Done |
 | 8 | Documentation, deploy, portfolio integration | ✅ Done |
+
+The Streamlit deployment pins DuckDB to `1.5.6` for MotherDuck compatibility in
+`apps/ui/requirements.txt`; Community Cloud installs that file rather than the root
+`uv.lock`. See [`docs/workflow.md`](docs/workflow.md#stage-10--serving-motherduck--streamlit-appsui)
+before upgrading the deployed client.
 <!-- /MAINTAINED -->
 
 ---

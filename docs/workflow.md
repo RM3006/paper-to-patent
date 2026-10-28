@@ -355,6 +355,12 @@ gold Parquet to R2, read over httpfs" design: one served source of truth, no
 
 **Watch-outs.**
 
+- **Pin the deployed DuckDB client.** Community Cloud installs
+  `apps/ui/requirements.txt`, which pins `duckdb==1.5.6`; the root `uv.lock` does not
+  control that environment. An open-ended `duckdb>=1.1.0` previously installed
+  DuckDB 2.0.0, which MotherDuck rejected at connection initialization. Before
+  changing the pin, check [MotherDuck's supported versions](https://motherduck.com/docs/duckdb-versions.json),
+  then verify the rebuilt app's dependency logs and a page that queries the warehouse.
 - The dev/prod switch (local `dev.duckdb` vs MotherDuck) is resolved **once** —
   `resources/warehouse.py` for the pipeline, `apps/ui/data.py` for the app. Assets never
   re-derive it. Both pick MotherDuck when `MOTHERDUCK_TOKEN` is set.
