@@ -13,6 +13,9 @@ from __future__ import annotations
 
 import pathlib
 
+import pytest
+from streamlit.testing.v1 import AppTest
+
 import render
 
 _UI_ROOT = pathlib.Path(render.__file__).parent
@@ -49,6 +52,43 @@ def test_chip_keys_are_unique_and_css_safe() -> None:
     assert len(keys) == len(set(keys))
     for key in keys:
         assert key.replace("_", "").isalnum(), f"{key!r} is not a valid CSS class"
+
+
+def _chip_app() -> None:
+    import streamlit as st
+
+    import render
+
+    options = [tuple(o) for o in st.session_state["options"]]
+    st.session_state["selected"] = render.render_chip_multiselect(
+        "Cluster", "chips", options, placeholder="", search_key="sb"
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "browser_value", "expected"),
+    [
+        ([("Cluster one", "c1")], 0, ["c1"]),
+        # With no options st_searchbox skips its index lookup and returns the raw browser value.
+        ([], "x') OR ('1'='1", []),
+    ],
+)
+def test_chip_multiselect_only_accepts_offered_values(
+    monkeypatch: pytest.MonkeyPatch,
+    options: list[tuple[str, str]],
+    browser_value: object,
+    expected: list[str],
+) -> None:
+    """The browser can send any JSON; only a value from `options` may become a filter."""
+    messages = iter([{"interaction": "submit", "value": browser_value}])
+    monkeypatch.setattr(
+        "streamlit_searchbox._get_react_component", lambda **_: next(messages, None)
+    )
+    at = AppTest.from_function(_chip_app)
+    at.session_state["options"] = options
+    at.run()
+    assert not at.exception
+    assert at.session_state["selected"] == expected
 
 
 # The real dim_paper.abstract of W2802367674, the Trace page's default paper.

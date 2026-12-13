@@ -423,7 +423,9 @@ def render_chip_multiselect(
     # pick actually happen" signal, independent of whether the picked value repeats.
     _generation = st.session_state[search_key]["key_react"]
     _seen_key = f"_{search_key}_seen_gen"
-    if picked and st.session_state.get(_seen_key) != _generation:
+    # With an empty options list st_searchbox returns the raw browser value unchecked,
+    # so only accept a value this filter actually offers.
+    if picked in label_by_value and st.session_state.get(_seen_key) != _generation:
         st.session_state[_seen_key] = _generation
         if picked not in st.session_state[session_key]:
             st.session_state[session_key].append(picked)
