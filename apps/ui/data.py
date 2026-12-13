@@ -50,13 +50,22 @@ def _query(sql: str, params: list[object] | None = None) -> pl.DataFrame:
         return conn.execute(sql, params or []).pl()
 
 
+def _in_clause(col: str, values: tuple[str, ...]) -> str:
+    """`col IN (?, ...)`, one placeholder per value. Callers must bind `values` as parameters.
+
+    Filter values come back from the browser, so they must never be written into SQL text.
+    """
+    return f"{col} IN ({', '.join('?' for _ in values)})"
+
+
 def _scope_clause(
     family_col: str,
     cluster_col: str,
     family_ids: tuple[str, ...] | None,
     cluster_ids: tuple[str, ...] | None,
-) -> str:
-    """A ' AND ...' SQL fragment restricting family_col/cluster_col to the given ID sets.
+) -> tuple[str, list[object]]:
+    """A ' AND ...' SQL fragment restricting family_col/cluster_col to the given ID sets,
+    plus the values to bind to its placeholders, in order.
 
     Both are optional; an empty/None set means "no restriction" on that dimension.
     Shared by the Organisation Profile page's family + cluster filters, which apply
@@ -67,13 +76,14 @@ def _scope_clause(
     own family_id_key.
     """
     clauses = []
+    params: list[object] = []
     if family_ids:
-        ids_sql = ", ".join(f"'{f}'" for f in family_ids)
-        clauses.append(f"{family_col} IN ({ids_sql})")
+        clauses.append(_in_clause(family_col, family_ids))
+        params.extend(family_ids)
     if cluster_ids:
-        ids_sql = ", ".join(f"'{c}'" for c in cluster_ids)
-        clauses.append(f"{cluster_col} IN ({ids_sql})")
-    return (" AND " + " AND ".join(clauses)) if clauses else ""
+        clauses.append(_in_clause(cluster_col, cluster_ids))
+        params.extend(cluster_ids)
+    return (" AND " + " AND ".join(clauses)) if clauses else "", params
 
 
 def compute_grant_lag_cutoff_year(max_year: int, avg_grant_lag_years: float | None) -> int:
@@ -392,10 +402,8 @@ def load_family_metrics(
     samples can be too small for a stable average. See CLAUDE.md rule 2's
     grant-lag exception and mart_family.sql for what this is (and isn't) used for.
     """
-    cluster_filter = ""
-    if cluster_ids:
-        ids_sql = ", ".join(f"'{c}'" for c in cluster_ids)
-        cluster_filter = f"AND cluster_id IN ({ids_sql})"
+    cluster_params = cluster_ids or ()
+    cluster_filter = f"AND {_in_clause('cluster_id', cluster_params)}" if cluster_params else ""
     return _query(
         f"""
         WITH patents AS (
@@ -456,7 +464,7 @@ def load_family_metrics(
         CROSS JOIN total_patents
         CROSS JOIN grant_lag
         """,
-        [family_id, family_id, family_id],
+        [family_id, *cluster_params, family_id, *cluster_params, family_id],
     )
 
 
@@ -518,10 +526,8 @@ def load_family_velocity(
     UI fades those trailing years. cluster_ids, if given, restricts the rollup to
     that subset of clusters (the Family Deepdive page's cluster filter).
     """
-    cluster_filter = ""
-    if cluster_ids:
-        ids_sql = ", ".join(f"'{c}'" for c in cluster_ids)
-        cluster_filter = f"AND cluster_id IN ({ids_sql})"
+    cluster_params = cluster_ids or ()
+    cluster_filter = f"AND {_in_clause('cluster_id', cluster_params)}" if cluster_params else ""
     return _query(
         f"""
         WITH paper_series AS (
@@ -551,7 +557,7 @@ def load_family_velocity(
         LEFT JOIN patent_series pts ON pts.year = ay.year
         ORDER BY ay.year
         """,
-        [family_id, family_id],
+        [family_id, *cluster_params, family_id, *cluster_params],
     )
 
 
@@ -570,10 +576,8 @@ def load_family_org_leaderboard(
     fact_publication -- see that mart's docstring, not the cluster label);
     excludes 'Unresolved' orgs and the c_noise cluster.
     """
-    cluster_filter = ""
-    if cluster_ids:
-        ids_sql = ", ".join(f"'{c}'" for c in cluster_ids)
-        cluster_filter = f"AND mc.cluster_id IN ({ids_sql})"
+    cluster_params = cluster_ids or ()
+    cluster_filter = f"AND {_in_clause('mc.cluster_id', cluster_params)}" if cluster_params else ""
     return _query(
         f"""
         WITH agg AS (
@@ -589,27 +593,29 @@ def load_family_org_leaderboard(
         ORDER BY agg.doc_count DESC
         LIMIT {top_n}
         """,
-        [family_id, side],
+        [family_id, side, *cluster_params],
     )
 
 
 @st.cache_data(ttl=3600)
 def load_top_orgs(cluster_ids: tuple[str, ...], side: str, top_n: int = 10) -> pl.DataFrame:
     """Top orgs by doc_count for the given cluster set and side ('paper'|'patent')."""
-    ids_sql = ", ".join(f"'{c}'" for c in cluster_ids)
-    return _query(f"""
+    return _query(
+        f"""
         SELECT
             org_id,
             canonical_name,
             SUM(doc_count) AS doc_count
         FROM main_marts.mart_competitive
-        WHERE cluster_id IN ({ids_sql})
-          AND side = '{side}'
+        WHERE {_in_clause("cluster_id", cluster_ids)}
+          AND side = ?
           AND canonical_name != 'Unresolved'
         GROUP BY org_id, canonical_name
         ORDER BY doc_count DESC
         LIMIT {top_n}
-    """)
+        """,
+        [*cluster_ids, side],
+    )
 
 
 # ── Org profile (Surface 3) ──────────────────────────────────────────────────────
@@ -726,7 +732,9 @@ def load_org_output_by_family(
     (never NULL; 'unattributed' for documents with no resolvable family) -- the UI
     maps it to a display name via render.FAMILY_LABELS.
     """
-    scope = _scope_clause("mc.family_id_key", "mc.cluster_id", family_ids, cluster_ids)
+    scope, scope_params = _scope_clause(
+        "mc.family_id_key", "mc.cluster_id", family_ids, cluster_ids
+    )
     return _query(
         f"""
         SELECT mc.family_id_key AS family_id, SUM(mc.doc_count) AS n_patents
@@ -735,7 +743,7 @@ def load_org_output_by_family(
         GROUP BY mc.family_id_key
         ORDER BY n_patents DESC
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -756,15 +764,16 @@ def load_dataset_totals(
     via mart_competitive's family_id_key, so the denominator must include the
     'unattributed' population too, or the percentage is numerator-not-subset-of-
     denominator even in the unfiltered (no family/cluster filter) case. With no
-    filters, _scope_clause returns "" and this simply counts every patent/paper.
+    filters, _scope_clause returns no clause and this simply counts every patent/paper.
     """
-    patent_scope = _scope_clause(
+    patent_scope, patent_params = _scope_clause(
         "COALESCE(fpf.family_id, 'unattributed')", "fpf.cluster_id", family_ids, cluster_ids
     )
-    paper_scope = _scope_clause(
+    paper_scope, paper_params = _scope_clause(
         "COALESCE(fp.family_id, 'unattributed')", "fp.cluster_id", family_ids, cluster_ids
     )
-    df = _query(f"""
+    df = _query(
+        f"""
         WITH patents AS (
             SELECT DISTINCT fpf.patent_id
             FROM main_marts.fact_patent_filing fpf
@@ -778,7 +787,9 @@ def load_dataset_totals(
         SELECT
             (SELECT COUNT(*) FROM papers)  AS total_papers,
             (SELECT COUNT(*) FROM patents) AS total_patents
-    """)
+        """,
+        [*patent_params, *paper_params],
+    )
     row = df.row(0, named=True)
     return {
         "total_papers":  int(row["total_papers"]  or 0),
@@ -823,7 +834,9 @@ def load_org_top_patent_clusters(
     family, joined after aggregation) -- a stable per-cluster accent colour, not
     the 5-way filter dimension.
     """
-    scope = _scope_clause("mc.family_id_key", "mc.cluster_id", family_ids, cluster_ids)
+    scope, scope_params = _scope_clause(
+        "mc.family_id_key", "mc.cluster_id", family_ids, cluster_ids
+    )
     return _query(
         f"""
         WITH agg AS (
@@ -840,7 +853,7 @@ def load_org_top_patent_clusters(
         ORDER BY agg.doc_count DESC
         LIMIT 5
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -859,7 +872,7 @@ def load_org_filing_years(
     them (previously this read an unfiltered total while the cards went through
     mart_competitive's cluster-noise exclusion -- the two could disagree).
     """
-    scope = _scope_clause(
+    scope, scope_params = _scope_clause(
         "COALESCE(fpf.family_id, 'unattributed')", "fpf.cluster_id", family_ids, cluster_ids
     )
     return _query(
@@ -870,7 +883,7 @@ def load_org_filing_years(
         GROUP BY year
         ORDER BY year
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -888,7 +901,7 @@ def load_org_intake(
     with load_org_influence, which also includes self-citation; an org building
     its patents on its own prior research is a real, disclosed signal.
     """
-    scope = _scope_clause(
+    scope, scope_params = _scope_clause(
         "COALESCE(fpf.family_id, 'unattributed')", "fpf.cluster_id", family_ids, cluster_ids
     )
     return _query(
@@ -906,7 +919,7 @@ def load_org_intake(
         ORDER BY n_papers_cited DESC
         LIMIT 10
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -924,7 +937,7 @@ def load_org_influence(
     which never excluded self-citation either; an org building on its own prior
     research is a real, disclosed signal, not a data artifact to hide.
     """
-    scope = _scope_clause(
+    scope, scope_params = _scope_clause(
         "COALESCE(fp.family_id, 'unattributed')", "fp.cluster_id", family_ids, cluster_ids
     )
     return _query(
@@ -942,7 +955,7 @@ def load_org_influence(
         ORDER BY n_patents DESC
         LIMIT 10
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -953,7 +966,7 @@ def load_org_flagship_paper(
     cluster_ids: tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
     """Single most-cited paper (by patents) for a given research org."""
-    scope = _scope_clause(
+    scope, scope_params = _scope_clause(
         "COALESCE(fp.family_id, 'unattributed')", "fp.cluster_id", family_ids, cluster_ids
     )
     return _query(
@@ -972,7 +985,7 @@ def load_org_flagship_paper(
         ORDER BY n_citing_patents DESC
         LIMIT 1
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -983,7 +996,7 @@ def load_org_flagship_patent(
     cluster_ids: tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
     """Single patent with most NPL paper citations for a given patenter org."""
-    scope = _scope_clause(
+    scope, scope_params = _scope_clause(
         "COALESCE(fpf.family_id, 'unattributed')", "fpf.cluster_id", family_ids, cluster_ids
     )
     return _query(
@@ -1001,7 +1014,7 @@ def load_org_flagship_patent(
         ORDER BY n_papers_cited DESC
         LIMIT 1
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -1115,7 +1128,9 @@ def load_org_paper_output_by_family(
 
     See load_org_output_by_family -- same family_id_key basis and UI label mapping.
     """
-    scope = _scope_clause("mc.family_id_key", "mc.cluster_id", family_ids, cluster_ids)
+    scope, scope_params = _scope_clause(
+        "mc.family_id_key", "mc.cluster_id", family_ids, cluster_ids
+    )
     return _query(
         f"""
         SELECT mc.family_id_key AS family_id, SUM(mc.doc_count) AS n_papers
@@ -1124,7 +1139,7 @@ def load_org_paper_output_by_family(
         GROUP BY mc.family_id_key
         ORDER BY n_papers DESC
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -1139,7 +1154,9 @@ def load_org_top_research_clusters(
     Same re-aggregation-before-ranking and cluster-accent-colour note as
     load_org_top_patent_clusters.
     """
-    scope = _scope_clause("mc.family_id_key", "mc.cluster_id", family_ids, cluster_ids)
+    scope, scope_params = _scope_clause(
+        "mc.family_id_key", "mc.cluster_id", family_ids, cluster_ids
+    )
     return _query(
         f"""
         WITH agg AS (
@@ -1156,7 +1173,7 @@ def load_org_top_research_clusters(
         ORDER BY agg.doc_count DESC
         LIMIT 5
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 
@@ -1172,7 +1189,7 @@ def load_org_paper_years(
     columns (family_id via COALESCE to 'unattributed' -- see _scope_clause) --
     no join needed. Same fact-table + family_id basis as the metric cards.
     """
-    scope = _scope_clause(
+    scope, scope_params = _scope_clause(
         "COALESCE(fp.family_id, 'unattributed')", "fp.cluster_id", family_ids, cluster_ids
     )
     return _query(
@@ -1185,7 +1202,7 @@ def load_org_paper_years(
         GROUP BY year
         ORDER BY year
         """,
-        [org_id],
+        [org_id, *scope_params],
     )
 
 

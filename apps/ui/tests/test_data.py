@@ -18,18 +18,55 @@ import data as data_module
 
 
 def test_scope_clause_no_restriction() -> None:
-    assert data_module._scope_clause("scf.family_id", "mc.cluster_id", None, None) == ""
-    assert data_module._scope_clause("scf.family_id", "mc.cluster_id", (), ()) == ""
+    assert data_module._scope_clause("scf.family_id", "mc.cluster_id", None, None) == ("", [])
+    assert data_module._scope_clause("scf.family_id", "mc.cluster_id", (), ()) == ("", [])
 
 
 def test_scope_clause_family_only() -> None:
-    clause = data_module._scope_clause("scf.family_id", "mc.cluster_id", ("euv", "sp"), None)
-    assert clause == " AND scf.family_id IN ('euv', 'sp')"
+    clause, params = data_module._scope_clause(
+        "scf.family_id", "mc.cluster_id", ("euv", "sp"), None
+    )
+    assert clause == " AND scf.family_id IN (?, ?)"
+    assert params == ["euv", "sp"]
 
 
 def test_scope_clause_family_and_cluster() -> None:
-    clause = data_module._scope_clause("scf.family_id", "mc.cluster_id", ("euv",), ("c1",))
-    assert clause == " AND scf.family_id IN ('euv') AND mc.cluster_id IN ('c1')"
+    clause, params = data_module._scope_clause(
+        "scf.family_id", "mc.cluster_id", ("euv",), ("c1",)
+    )
+    assert clause == " AND scf.family_id IN (?) AND mc.cluster_id IN (?)"
+    assert params == ["euv", "c1"]
+
+
+# Closes the quoted IN list and makes the filter always true, if it is ever pasted into SQL.
+_HOSTILE_ID = "x') OR ('1'='1"
+
+
+def test_hostile_filter_values_are_matched_literally(fixture_db: None) -> None:
+    """Filter values come from the browser: a hostile one must match nothing, not run as SQL."""
+    hostile = (_HOSTILE_ID,)
+    nothing = {"total_patents": 0, "total_papers": 0}
+    assert data_module.load_dataset_totals(cluster_ids=hostile) == nothing
+    assert data_module.load_dataset_totals(family_ids=hostile) == nothing
+    assert data_module.load_org_output_by_family("org_a", cluster_ids=hostile).is_empty()
+    assert data_module.load_org_output_by_family("org_a", family_ids=hostile).is_empty()
+    assert data_module.load_org_intake("org_a", cluster_ids=hostile).is_empty()
+    assert data_module.load_family_org_leaderboard(
+        "euv", "patent", cluster_ids=hostile
+    ).is_empty()
+    assert data_module.load_top_orgs(hostile, "patent").is_empty()
+    assert data_module.load_top_orgs(("c1",), _HOSTILE_ID).is_empty()
+    metrics = data_module.load_family_metrics("euv", cluster_ids=hostile).row(0, named=True)
+    assert (metrics["n_patents"], metrics["n_papers"]) == (0, 0)
+
+
+def test_filters_bind_several_values_in_order(fixture_db: None) -> None:
+    """Two families and two clusters at once: p5 and p7-p9 are the only patents in scope."""
+    totals = data_module.load_dataset_totals(("euv", "lasers"), ("c3", "c4"))
+    assert totals == {"total_patents": 4, "total_papers": 0}
+    top = data_module.load_top_orgs(("c1", "c2"), "patent", 2)
+    assert top["org_id"].to_list() == ["org_a", "org_b"]
+    assert top["doc_count"].to_list() == [115, 80]
 
 
 def test_compute_grant_lag_cutoff_year_rounds_and_subtracts() -> None:
